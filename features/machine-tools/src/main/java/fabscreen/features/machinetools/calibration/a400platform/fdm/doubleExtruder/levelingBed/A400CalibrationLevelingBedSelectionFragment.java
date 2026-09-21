@@ -173,7 +173,7 @@ public class A400CalibrationLevelingBedSelectionFragment extends BaseFragment {
             @Override
             public void afterTextChanged(Editable s) {
                 if (!TextUtils.isEmpty(s.toString())) {
-                    mTemperature = getInputValue(StringToValueUtils.parseInt(s.toString()), 0, 80);
+                    mTemperature = getInputValue(StringToValueUtils.parseInt(s.toString()), 0, A400LevelingBedViewModel.MAX_BED_CALIBRATION_TEMPERATURE);
                     mEtBedTemperature.setText("" + mTemperature);
                 }
 
@@ -227,12 +227,13 @@ public class A400CalibrationLevelingBedSelectionFragment extends BaseFragment {
                 helper.setA400LevelingBedCalibrationMode(A400_LEVELING_BED_CALIBRATION_MANUAL);
             } else {
                 mRlTemperature.setVisibility(View.VISIBLE);
-                mEtBedTemperature.setText(String.valueOf(helper.getA400LevelingBedCalibrationBedTemperature()));
+                // mTemperature, not the stored preference: it keeps a value the user typed before
+                // toggling the mode, which is only written back on confirm.
+                mEtBedTemperature.setText(String.valueOf(mTemperature));
             }
         } else {
             mRlTemperature.setVisibility(View.INVISIBLE);
         }
-
     }
 
     private List<CalibrationModeSelectionItem> getSections() {

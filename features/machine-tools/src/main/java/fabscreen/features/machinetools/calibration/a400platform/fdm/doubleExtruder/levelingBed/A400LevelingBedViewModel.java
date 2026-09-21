@@ -5,6 +5,7 @@ import android.annotation.SuppressLint;
 import com.orhanobut.logger.Logger;
 
 import java.util.ArrayList;
+import java.util.List;
 
 import fabscreen.platform.base.instantiation.ServiceContainer;
 import fabscreen.platform.base.service.IMachine;
@@ -30,6 +31,12 @@ import io.reactivex.subjects.PublishSubject;
 @SuppressLint("AutoDispose")
 public class A400LevelingBedViewModel extends BaseViewModel {
 
+    /** Highest bed temperature the calibration may set, same range as the selection screen input. */
+    public final static int MAX_BED_CALIBRATION_TEMPERATURE = 80;
+
+    /** Degrees within which the bed is considered to have reached its calibration target, heating up or cooling down. */
+    private final static float BED_TEMPERATURE_READY_TOLERANCE = 1f;
+
     private final static int[][] mDirection = {{0, 1}, {-1, 0}, {0, -1}, {1, 0}}; // right, up, left, down, rotate with counterclockwise
     private int mGrid = 0;
     private boolean mIsAutoMode = false;
@@ -48,6 +55,12 @@ public class A400LevelingBedViewModel extends BaseViewModel {
     private BehaviorSubject<Boolean> mTodoNext = BehaviorSubject.createDefault(false);
     private BehaviorSubject<Boolean> mToolheadStatusState = BehaviorSubject.createDefault(false);
     private BehaviorSubject<Boolean> mBedStatusState = BehaviorSubject.createDefault(false);
+    /** Bed targets ({zoneIndex, targetTemperature}) as they were before the calibration heated the bed. */
+    private final ArrayList<int[]> mBedSnapshotZoneTargets = new ArrayList<>();
+    private int mBedSnapshotWorkMode = HeatedBed.HeatedBedStatus.HEATED_BED_STATUS_WORK_MODE_WHOLE;
+    private boolean mHasBedSnapshot = false;
+    /** The pre-heat question is asked once per run; a recreated view must not ask it again. */
+    private boolean mPreheatChoiceMade = false;
 
     public A400LevelingBedViewModel() {
         super();
@@ -83,7 +96,11 @@ public class A400LevelingBedViewModel extends BaseViewModel {
                         }
                     }
                 }, LogHelper::log);
-        Observable.zip(mToolheadStatusState, mBedStatusState, (toolState, bedState) -> toolState && bedState)
+        // combineLatest, not zip: zip pairs emissions by index, which only held together while both
+        // sources exclusively emitted true. Now that either side also reports "not ready any more",
+        // the two streams emit at different rates and zip would pair a stale bed reading with a
+        // fresh toolhead one.
+        Observable.combineLatest(mToolheadStatusState, mBedStatusState, (toolState, bedState) -> toolState && bedState)
                 .as(bindToLifecycle())
                 .subscribe(aBoolean -> mTodoNext.onNext(aBoolean), LogHelper::log);
         float currentTemperature = machineController.getHeatedBed().getHeatedBedStatusSubjectHolder().getValue().getZoneList().get(0).getCurrentTemperature();
@@ -215,6 +232,118 @@ public class A400LevelingBedViewModel extends BaseViewModel {
                 });
     }
 
+    /**
+     * Remembers the bed targets and work mode the user had set, before the calibration overwrites
+     * them with its own temperature. Only the first call in a calibration run is taken into
+     * account, so re-entering a step cannot snapshot the calibration temperature itself.
+     */
+    public void snapshotBedState() {
+        if (mHasBedSnapshot) return;
+        HeatedBed heatedBed = machineController.getHeatedBed();
+        if (heatedBed == null) return;
+        HeatedBed.HeatedBedStatus status = heatedBed.getHeatedBedStatusSubjectHolder().getValue();
+        if (status == null || status.getZoneList() == null || status.getZoneList().isEmpty()) return;
+
+        mBedSnapshotZoneTargets.clear();
+        for (HeatedBed.ZoneInfo zone : status.getZoneList()) {
+            mBedSnapshotZoneTargets.add(new int[]{zone.getZoneIndex(), zone.getTargetTemperature()});
+        }
+        mBedSnapshotWorkMode = status.getWorkMode();
+        mHasBedSnapshot = true;
+    }
+
+    /**
+     * The temperature auto bed leveling would use if the pre-heat already running were adopted: the
+     * configured one, raised to that pre-heat. Without adopting it, a bed pre-heated to 80 °C gets
+     * its target pulled back down to the configured value and slowly drifts towards it for the
+     * whole run, so the points are not all probed at the same temperature.
+     * <p>
+     * A pre-heat lower than the configured temperature changes nothing, and an explicit
+     * "no heating" (0 °C) configuration is left alone.
+     */
+    private static int effectiveBedCalibrationTemperature(int configuredTemperature, int preheatTemperature) {
+        if (configuredTemperature <= 0) return configuredTemperature;
+        return Math.max(configuredTemperature, Math.min(preheatTemperature, MAX_BED_CALIBRATION_TEMPERATURE));
+    }
+
+    /**
+     * Raises this run's temperature to the pre-heat captured by {@link #snapshotBedState()}, after
+     * the operator has chosen to keep that pre-heat rather than wait for the bed to cool down. The
+     * pre-heat comes from the snapshot rather than a second read, so it cannot pick up a target
+     * this calibration set itself. Call it before anything heats or shows an estimated duration.
+     */
+    public void adoptPreheatTemperature() {
+        if (!mHasBedSnapshot) return;
+        mPreheatChoiceMade = true;
+
+        int adopted = effectiveBedCalibrationTemperature(mBedCalibrationBedTemperature, snapshotPreheatTemperature());
+        if (adopted == mBedCalibrationBedTemperature) return;
+
+        mBedCalibrationBedTemperature = adopted;
+        // The estimate was computed in the constructor, against the configured temperature.
+        wholeCalculateTime = CalculateHeatingTime() + mGrid * mGrid * LEVELING_POINT_TIME;
+    }
+
+    /**
+     * Records that the operator chose to calibrate at the configured temperature and wait for the
+     * bed to cool down to it, so the choice is not asked again for this run.
+     */
+    public void declinePreheatTemperature() {
+        mPreheatChoiceMade = true;
+    }
+
+    /**
+     * Whether the operator still has to be asked about a running pre-heat, because adopting it
+     * would raise the configured temperature. Probing above the configured temperature is their
+     * call rather than a silent override, and it is only asked once per calibration run.
+     */
+    public boolean wouldAdoptPreheatTemperature() {
+        if (!mHasBedSnapshot || mPreheatChoiceMade) return false;
+        return effectiveBedCalibrationTemperature(mBedCalibrationBedTemperature, snapshotPreheatTemperature()) != mBedCalibrationBedTemperature;
+    }
+
+    private int snapshotPreheatTemperature() {
+        int preheat = 0;
+        for (int[] zone : mBedSnapshotZoneTargets) {
+            preheat = Math.max(preheat, zone[1]);
+        }
+        return preheat;
+    }
+
+    /**
+     * Puts the bed back into the state captured by {@link #snapshotBedState()}: the user's own
+     * pre-heat is kept, and a bed that was off before the calibration is switched off again.
+     * Does nothing when no snapshot was taken. The snapshot is kept until the restore actually
+     * succeeds, so a failed attempt can simply be retried by calling this again.
+     * <p>
+     * Only the bed/center target and the work mode are independently settable on the firmware;
+     * the chamber/outer target is derived from them (mirrored in WHOLE mode, forced towards 0 in
+     * INNER mode) and the firmware's per-zone command ({@code 0x14/0x02}) actually applies to
+     * every zone regardless of the index it is sent with. So the snapshot is restored as a single
+     * target-and-mode command rather than as independent per-zone targets.
+     */
+    public Observable<ResponseStructure> restoreBedState() {
+        if (!mHasBedSnapshot) return Observable.just(new ResponseStructure());
+
+        HeatedBed heatedBed = machineController.getHeatedBed();
+        if (heatedBed == null) return Observable.just(new ResponseStructure());
+
+        int highestTarget = 0;
+        for (int[] zone : mBedSnapshotZoneTargets) {
+            highestTarget = Math.max(highestTarget, zone[1]);
+        }
+
+        // The mode is restored from what was captured at snapshot time rather than re-derived
+        // from the targets: INNER mode can still report a positive chamber/outer target above
+        // DOUBLE_ZONE_BED_TOGETHER_ALLOW_MAX_TEMP (see Temperature::setTargetBed in the
+        // firmware), so "more than one zone has a positive target" does not reliably mean WHOLE.
+        // This also restores the right mode when the bed was simply off (both targets 0).
+        Observable<ResponseStructure> restore = heatedBed.setTargetTemperatureAndMode(highestTarget, mBedSnapshotWorkMode);
+        return restore.doOnNext(responseStructure -> {
+            if (responseStructure.isSuccess()) mHasBedSnapshot = false;
+        });
+    }
+
     public Observable<ResponseStructure> startHeating() {
         return machineController.getHeatedBed().setTargetTemperatureAndMode(mBedCalibrationBedTemperature, HeatedBed.HeatedBedStatus.HEATED_BED_STATUS_WORK_MODE_WHOLE)
                 .flatMap(responseStructure -> responseStructure.isSuccess() ? fdmController.setExtruderTemperature(0, 0, 150) : Observable.just(responseStructure));
@@ -299,9 +428,10 @@ public class A400LevelingBedViewModel extends BaseViewModel {
         return fdmController.getToolheadStatusSubjectHolder(0).getObservable()
                 .doOnNext(toolheadStatus -> {
                     float currentTemperature = toolheadStatus.getExtruderList().get(0).getTemperature();
-                    if (currentTemperature >= 150) {
-                        mToolheadStatusState.onNext(true);
-                    }
+                    // Published on every reading rather than latched on the first hit, so a nozzle
+                    // that drops back below the threshold withdraws its readiness again. The
+                    // consumer only acts on true and de-duplicates, so brief flapping is harmless.
+                    mToolheadStatusState.onNext(currentTemperature >= 150);
                 });
     }
 
@@ -312,10 +442,35 @@ public class A400LevelingBedViewModel extends BaseViewModel {
                     float currentTemperature = heatedBedStatus.getZoneList().get(0).getCurrentTemperature();
                     int time = (int) (Math.abs(targetTemperature - currentTemperature) * HEATING_SPEED) + mGrid * mGrid * LEVELING_POINT_TIME;
                     mHeatTimeSubject.onNext(time);
-                    if (currentTemperature >= mBedCalibrationBedTemperature && mBedCalibrationBedTemperature != 0) {
-                        mBedStatusState.onNext(true);
-                    }
+                    mBedStatusState.onNext(isBedAtCalibrationTemperature(heatedBedStatus));
                 });
+    }
+
+    /**
+     * Whether the bed can be considered ready for probing.
+     *
+     * <p>Every zone must report the calibration temperature as <em>its own target</em> and must
+     * have reached it. Checking the reported target is what rules out a stale reading: monitoring
+     * starts before {@link #startHeating()} is sent, so without it a bed on its way from 20 to
+     * 80 degrees would be declared ready the moment it passed a previously configured 60.
+     *
+     * <p>The comparison is tolerance-based rather than {@code current >= target} so that a bed
+     * which has to cool down to a lower configured temperature (the operator declined the
+     * pre-heat) is recognized as ready too, not just one that is still heating up. Readiness is
+     * published on every reading, including {@code false}, so a bed that drifts back out of
+     * tolerance withdraws it again instead of staying latched.
+     */
+    private boolean isBedAtCalibrationTemperature(HeatedBed.HeatedBedStatus heatedBedStatus) {
+        if (mBedCalibrationBedTemperature == 0) return false;
+        List<HeatedBed.ZoneInfo> zoneList = heatedBedStatus.getZoneList();
+        if (zoneList == null || zoneList.isEmpty()) return false;
+        for (HeatedBed.ZoneInfo zone : zoneList) {
+            if (zone.getTargetTemperature() != mBedCalibrationBedTemperature) return false;
+            if (Math.abs(zone.getCurrentTemperature() - mBedCalibrationBedTemperature) > BED_TEMPERATURE_READY_TOLERANCE) {
+                return false;
+            }
+        }
+        return true;
     }
 
     public Observable<ResponseStructure> getInterruptAutoLevelingObservable() {
