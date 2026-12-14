@@ -64,6 +64,15 @@ public final class ObicoGcodeDownloader {
     private static final int MAX_REDIRECTS = 5;
     private static final int BUFFER_BYTES = 64 * 1024;
     private static final long MAX_FILE_BYTES = 2L * 1024L * 1024L * 1024L;
+    /**
+     * Free space that must remain on the app data partition after a download. Matches the
+     * reserve used by the dashboard and Orca upload paths so a cloud print can never starve
+     * preferences, logs or the print-workspace copy of an in-progress job.
+     */
+    static final long STORAGE_RESERVE_BYTES = 300L * 1024L * 1024L;
+    private static final long FREE_SPACE_CHECK_INTERVAL_BYTES = 16L * 1024L * 1024L;
+    /** Staging files older than this cannot belong to a live download (crash leftovers). */
+    private static final long STALE_PART_AGE_MILLIS = 60L * 60L * 1000L;
     private static final Object PUBLISH_LOCK = new Object();
     private static final Executor VALIDATION_EXECUTOR = Executors.newCachedThreadPool(
             new DownloaderThreadFactory());
@@ -288,6 +297,11 @@ public final class ObicoGcodeDownloader {
                     fail("The G-code file is larger than the 2 GiB download limit.");
                     return;
                 }
+                if (declaredLength > 0L
+                        && !hasRoomFor(uploadDirectory, declaredLength)) {
+                    fail("Not enough free storage on the printer for this G-code file.");
+                    return;
+                }
                 try {
                     streamAndPublish(body);
                 } finally {
@@ -307,6 +321,7 @@ public final class ObicoGcodeDownloader {
                  FileOutputStream fileOutput = new FileOutputStream(partFile, false);
                  BufferedOutputStream output = new BufferedOutputStream(fileOutput)) {
                 int read;
+                long nextSpaceCheckAt = FREE_SPACE_CHECK_INTERVAL_BYTES;
                 while ((read = input.read(buffer)) != -1) {
                     if (read == 0) {
                         continue;
@@ -316,11 +331,22 @@ public final class ObicoGcodeDownloader {
                     }
                     output.write(buffer, 0, read);
                     total += read;
+                    // Content-Length may be absent or wrong (chunked transfer), so keep
+                    // checking while streaming instead of trusting the header alone.
+                    if (total >= nextSpaceCheckAt) {
+                        nextSpaceCheckAt = total + FREE_SPACE_CHECK_INTERVAL_BYTES;
+                        if (!hasRoomFor(uploadDirectory, 0L)) {
+                            throw new InsufficientStorageException();
+                        }
+                    }
                 }
                 output.flush();
                 fileOutput.getFD().sync();
             } catch (FileTooLargeException exception) {
                 fail("The G-code file is larger than the 2 GiB download limit.");
+                return;
+            } catch (InsufficientStorageException exception) {
+                fail("Not enough free storage on the printer for this G-code file.");
                 return;
             }
 
@@ -525,6 +551,7 @@ public final class ObicoGcodeDownloader {
         if (!root.equals(resolvedUpload.getParentFile())) {
             throw new IOException("Invalid upload directory");
         }
+        deleteStalePartFiles(resolvedUpload);
         return resolvedUpload;
     }
 
@@ -742,6 +769,30 @@ public final class ObicoGcodeDownloader {
     }
 
     private static final class FileTooLargeException extends IOException {
+    }
+
+    private static final class InsufficientStorageException extends IOException {
+    }
+
+    static boolean hasRoomFor(File directory, long additionalBytes) {
+        long usable = directory.getUsableSpace();
+        // getUsableSpace() returns 0 when the path cannot be queried; fail closed.
+        return usable > 0L && usable - Math.max(0L, additionalBytes) >= STORAGE_RESERVE_BYTES;
+    }
+
+    /** Removes staging files left behind by a crash or power loss during an earlier download. */
+    private static void deleteStalePartFiles(File uploadDirectory) {
+        File[] leftovers = uploadDirectory.listFiles((dir, name) ->
+                name.startsWith(".obico-") && name.endsWith(".part"));
+        if (leftovers == null) {
+            return;
+        }
+        long cutoff = System.currentTimeMillis() - STALE_PART_AGE_MILLIS;
+        for (File leftover : leftovers) {
+            if (leftover.isFile() && leftover.lastModified() < cutoff) {
+                deleteQuietly(leftover);
+            }
+        }
     }
 
     private static void closeQuietly(Closeable closeable) {

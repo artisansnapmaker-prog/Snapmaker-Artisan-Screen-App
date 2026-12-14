@@ -27,22 +27,31 @@ public final class ObicoCommandGate {
         }
         long now = Math.max(0L, nowMillis);
         prune(now);
-        Long seenAt = fingerprints.get(command.getFingerprint());
-        if (seenAt != null && now - seenAt < DEDUP_WINDOW_MILLIS) {
-            return Decision.DUPLICATE;
+        // Only commands that carry a server-assigned id can be recognised as replays. Obico
+        // normally sends pause/cancel without an id, so a content hash would make a user's
+        // second, deliberate "Cancel" within the window indistinguishable from a replay and
+        // silently drop it.
+        boolean replayable = !isEmpty(command.getServerId());
+        if (replayable) {
+            Long seenAt = fingerprints.get(command.getFingerprint());
+            if (seenAt != null && now - seenAt < DEDUP_WINDOW_MILLIS) {
+                return Decision.DUPLICATE;
+            }
         }
 
         int typeIndex = command.getType().ordinal();
         long lastAccepted = lastAcceptedByType[typeIndex];
         if (lastAccepted > 0L && now - lastAccepted < PER_COMMAND_RATE_LIMIT_MILLIS) {
-            fingerprints.put(command.getFingerprint(), now);
-            trim();
+            // Do not remember a rate-limited command: it was never executed, so a retry after
+            // the rate-limit interval must be allowed.
             return Decision.RATE_LIMITED;
         }
 
-        fingerprints.put(command.getFingerprint(), now);
+        if (replayable) {
+            fingerprints.put(command.getFingerprint(), now);
+            trim();
+        }
         lastAcceptedByType[typeIndex] = now;
-        trim();
         return Decision.ALLOWED;
     }
 
@@ -51,6 +60,10 @@ public final class ObicoCommandGate {
         for (int index = 0; index < lastAcceptedByType.length; index++) {
             lastAcceptedByType[index] = 0L;
         }
+    }
+
+    private static boolean isEmpty(String value) {
+        return value == null || value.isEmpty();
     }
 
     private void prune(long nowMillis) {

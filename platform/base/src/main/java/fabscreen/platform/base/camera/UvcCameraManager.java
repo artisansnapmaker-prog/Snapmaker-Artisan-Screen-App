@@ -62,6 +62,12 @@ public final class UvcCameraManager {
     private static final int MAX_ACTIVE_CLIENTS = 8;
     private static final int MAX_VIDEO_NODE = 64;
     private static final int CAPTURE_READ_TIMEOUT_MS = 750;
+    /**
+     * Some UVC cameras stop delivering frames without reporting an error (firmware hang,
+     * brown-out on an unpowered hub). Treat such a silent stall as a disconnect so the normal
+     * reopen path runs instead of serving a frozen picture for the rest of the print.
+     */
+    private static final long CAPTURE_STALL_TIMEOUT_MS = 10_000L;
     private static final long SOURCE_CACHE_MS = 10_000L;
     private static final long CLIENT_LEASE_MS = 30_000L;
     private static final long CLIENT_RELEASE_TOMBSTONE_MS = 10_000L;
@@ -896,6 +902,7 @@ public final class UvcCameraManager {
         long invalidFrameSince = 0L;
         final long publishIntervalNanos = 1_000_000_000L / Math.max(1, publishFps);
         String terminalError = "";
+        long lastCapturedAt = SystemClock.elapsedRealtime();
         try {
             while (!Thread.currentThread().isInterrupted() && shouldCapture(handle)) {
                 byte[] captured = V4l2Native.readFrame(handle, CAPTURE_READ_TIMEOUT_MS);
@@ -905,8 +912,14 @@ public final class UvcCameraManager {
                         terminalError = error;
                         break;
                     }
+                    if (SystemClock.elapsedRealtime() - lastCapturedAt
+                            >= CAPTURE_STALL_TIMEOUT_MS) {
+                        terminalError = "USB camera stopped sending frames";
+                        break;
+                    }
                     continue;
                 }
+                lastCapturedAt = SystemClock.elapsedRealtime();
                 if (!shouldCapture(handle)) break;
 
                 long nowNanos = System.nanoTime();
@@ -934,14 +947,17 @@ public final class UvcCameraManager {
                 }
                 invalidFrameSince = 0L;
                 synchronized (stateLock) {
+                    // stop()/releaseClient() or a source switch may have detached this handle
+                    // while the frame was being read or encoded. Publishing now would mark an
+                    // idle camera as streaming or show camera A's frame after switching to B.
+                    if (nativeHandle != handle) break;
                     lastError = "";
                     state = "streaming";
                     message = activeSource == null
                             ? "Streaming USB camera"
                             : "Streaming " + activeSource.displayName;
+                    latestFrame = new Frame(++nextSequence, System.currentTimeMillis(), jpeg);
                 }
-                Frame frame = new Frame(++nextSequence, System.currentTimeMillis(), jpeg);
-                latestFrame = frame;
                 signalFrameWaiters();
             }
         } catch (Throwable failure) {
